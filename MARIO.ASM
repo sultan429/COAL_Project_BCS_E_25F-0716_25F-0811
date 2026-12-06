@@ -993,6 +993,33 @@ DrawEnemies:
     popa
     ret
 
+; CountTime: 18.2 ticks = 1 second, so every tick adds 10 parts and
+; every 182 parts the clock goes down 1. At 0 Mario dies.
+; Also counts down the blinking time.
+CountTime:
+    pusha
+    mov ax, [elapsed]
+    mov bx, 10
+    mul bx
+    add [time_parts], ax
+.second:
+    cmp word [time_parts], 182
+    jl .blink
+    sub word [time_parts], 182
+    cmp word [time_left], 0
+    je .second
+    dec word [time_left]
+    jnz .second
+    mov byte [dead], 1          ; time is up
+    jmp .second
+.blink:
+    cmp word [invuln], 0
+    je .done
+    dec word [invuln]
+.done:
+    popa
+    ret
+
 ;===================== NEW GAME, DYING, WINNING ======================
 ; ChangeState(state): switch the state and forget any old key press
 ChangeState:
@@ -1046,6 +1073,20 @@ ResetLevel:
     mov word [coin_timer], 0
     pop es
     popa
+    ret
+
+; StartDying: freeze the game, jump picture, hop (no hop in a pit)
+StartDying:
+    mov word [mario_vx], 0
+    mov word [invuln], 0
+    mov byte [on_ground], 0
+    cmp byte [dead], 2
+    je .pit
+    mov word [mario_vy], DEATH_HOP
+.pit:
+    mov word [timer], DYING_TICKS
+    push word S_DYING
+    call ChangeState
     ret
 
 ; DrawGame: the whole game picture
@@ -1167,6 +1208,92 @@ StatePlay:
     call DrawGame
     popa
     ret
+
+; DYING: fall with gravity, no collisions; then lives - 1
+StateDying:
+    pusha
+    mov ax, [mario_vy]
+    add ax, GRAVITY
+    cmp ax, MAX_FALL
+    jle .speedOk
+    mov ax, MAX_FALL
+.speedOk:
+    mov [mario_vy], ax
+    push word mario_yf
+    push ax
+    call AddSpeed
+    dec word [timer]
+    jnz .draw
+    dec word [lives]
+    mov ax, S_OVER
+    cmp word [lives], 0
+    je .next
+    mov ax, S_LOST
+    mov word [timer], LOST_TICKS
+.next:
+    push ax
+    call ChangeState
+.draw:
+    call DrawGame
+    popa
+    ret
+
+; LIFE LOST: 2 seconds, then the level restarts
+StateLost:
+    dec word [timer]
+    jnz .draw
+    call ResetLevel
+    push word S_PLAY
+    call ChangeState
+.draw:
+    push word BLACK
+    call ClearBuffer
+    push word 80
+    push word 56
+    push word 160
+    push word 88
+    call DrawBox
+    push word lost_texts
+    call DrawTexts
+    push word 132
+    push word 90
+    push word small_stand
+    push word 0
+    call DrawSprite
+    push word 166
+    push word 94
+    push word [lives]
+    push word 2
+    push word WHITE
+    call PrintNumber
+    ret
+
+; GAME OVER: final score. Enter = title
+StateOver:
+    pusha
+    call GetKey
+    cmp ax, KEY_ENTER
+    jne .draw
+    push word S_TITLE
+    call ChangeState
+.draw:
+    push word BLACK
+    call ClearBuffer
+    push word 40
+    push word 48
+    push word 240
+    push word 104
+    call DrawBox
+    push word over_texts
+    call DrawTexts
+    push word 200
+    push word 98
+    push word [score_low]
+    push word [score_high]
+    push word YELLOW
+    call PrintScore
+    popa
+    ret
 StateExit:                      ; never runs: the main loop stops first
     ret
 ;================================ DATA ================================
@@ -1208,6 +1335,7 @@ palette  db 0,0,0, 63,63,63, 4,4,4, 54,10,6, 63,42,26, 34,18,4   ; 0-5
          db 8,14,48, 60,38,20, 38,16,4, 46,20,6, 63,52,8, 44,28,0 ; 6-B
          db 6,40,6, 30,58,22, 0,20,0, 38,22,10                    ; C-F
          db 23,37,63, 6,8,30                                      ; 16-17
+txt_world  db "WORLD 1-1", 0
 txt_title1 db "SUPER MARIO", 0
 txt_title2 db "ENGINE", 0
 txt_start  db "START GAME", 0
@@ -1216,11 +1344,19 @@ txt_team1  db "COAL PROJECT - BCS-3E", 0     ; section
 txt_team2  db "ABDULLAH SULTAN  25F-0716", 0 ; team members and
 txt_team3  db "MARYAM HASSAN    25F-0811", 0 ; roll numbers
 txt_help   db "UP/DOWN + ENTER  ESC=EXIT", 0
+txt_ready  db "GET READY", 0
+txt_final  db "FINAL SCORE", 0
+txt_enter  db "PRESS ENTER FOR TITLE", 0
+txt_over   db "GAME OVER", 0
 title_texts dw 72,18,txt_title1,RED,2, 70,16,txt_title1,YELLOW,2
             dw 112,36,txt_title2,WHITE,2, 120,62,txt_start,WHITE,1
             dw 144,78,txt_exit,WHITE,1, 48,94,txt_team1,YELLOW,1
             dw 48,105,txt_team2,WHITE,1, 48,116,txt_team3,WHITE,1
             dw 60,128,txt_help,GOLD,1, -1
+lost_texts  dw 124,70,txt_world,WHITE,1, 156,94,txt_x,WHITE,1
+            dw 120,120,txt_ready,YELLOW,1, -1
+over_texts  dw 88,64,txt_over,RED,2, 64,98,txt_final,WHITE,1
+            dw 76,126,txt_enter,GOLD,1, -1
 enemies    times 8*E_SIZE db 0  ; enemies while playing
 
 ; ---- enemies at the start of a life (copied into "enemies") ----
@@ -1333,7 +1469,6 @@ db "0111111111111110","00DDDDDDDDDDDD00","0001111111111000","0000111111110000"
 ; ---- not written yet: empty stubs, replaced in later commits ----
 AddScore:         ret 2
 CheckMario:       ret
-CountTime:        ret
 DrawHUD:          ret
 DrawItems:        ret
 DrawMap:          ret
@@ -1343,19 +1478,18 @@ HitBlock:         ret 4
 InstallInterrupts: ret
 IsSolid:          ret 4
 MoveMushroom:     ret
+PrintScore:       ret 10
 RemoveInterrupts: ret
 ResetMap:         ret
-StartDying:       ret
 StartWin:         ret
 StatePause:       ret
 StateWin:         ret
 WaitForTick:      ret
 coin_timer: dw 0
+elapsed: dw 0
 keys: times 128 db 0
 last_key: dw 0
 mush: times 16 db 0
 ticks: dw 0
+txt_x: db 0
 StateDone:        ret
-StateDying:       ret
-StateLost:        ret
-StateOver:        ret
