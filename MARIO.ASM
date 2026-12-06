@@ -398,6 +398,292 @@ PrintNumber:
     pop bp
     ret 10
 
+; MoveCamera: follow Mario when he is past x 160 on the screen, never
+; more than 640, never back. Mario cannot go left of the screen.
+MoveCamera:
+    pusha
+    mov ax, [mario_x]
+    sub ax, [camera_x]
+    cmp ax, 160
+    jle .leftWall
+    mov ax, [mario_x]
+    sub ax, 160
+    cmp ax, CAMERA_MAX
+    jle .notTooFar
+    mov ax, CAMERA_MAX
+.notTooFar:
+    cmp ax, [camera_x]
+    jle .leftWall
+    mov [camera_x], ax
+.leftWall:
+    mov ax, [camera_x]
+    cmp [mario_x], ax
+    jge .done
+    mov [mario_x], ax
+    mov byte [mario_xf], 0
+    mov word [mario_vx], 0
+.done:
+    popa
+    ret
+
+;===================== FIXED POINT AND RECTANGLES ====================
+; AddSpeed(address, speed): position += speed. Position = fraction byte +
+; pixel word. Speed is 8.8 (AH pixels, AL fraction): ADD the fractions,
+; then ADC AH (made a signed word DX, DH = FFh if negative) + carry.
+AddSpeed:
+    push bp
+    mov bp, sp
+    pusha
+    mov bx, [bp+6]
+    mov ax, [bp+4]
+    mov dl, ah
+    mov dh, 0
+    cmp ah, 0
+    jge .positive
+    mov dh, 0FFh
+.positive:
+    add [bx], al
+    adc [bx+1], dx
+    popa
+    pop bp
+    ret 4
+;=============================== MARIO ===============================
+; mario_x, mario_y = top-left corner. mario_h = 16 (Small) or 32 (Super).
+
+; MoveMario: keys -> speed, jump, gravity, then move X and fix walls,
+; then move Y and fix floor / ceiling, then check for a pit
+MoveMario:
+    pusha
+    mov ax, [mario_y]
+    mov [mario_old_y], ax       ; for the stomp test
+    mov bx, MAX_WALK            ; BX = speed limit
+    cmp byte [keys+KEY_SHIFT], 1
+    jne .limitSet
+    mov bx, MAX_RUN
+.limitSet:
+    mov ax, [mario_vx]
+    cmp byte [keys+KEY_RIGHT], 1
+    jne .notRight
+    cmp byte [keys+KEY_LEFT], 1
+    je .noKey                   ; both keys = no key
+    mov byte [facing], 0
+    add ax, WALK_ACC
+    cmp word [mario_vx], 0
+    jge .limitRight
+    add ax, BRAKE-WALK_ACC      ; was going left: brake harder
+.limitRight:
+    cmp ax, bx
+    jle .saveSpeed
+    mov ax, bx
+    jmp .saveSpeed
+.notRight:
+    cmp byte [keys+KEY_LEFT], 1
+    jne .noKey
+    mov byte [facing], 1
+    sub ax, WALK_ACC
+    cmp word [mario_vx], 0
+    jle .limitLeft
+    sub ax, BRAKE-WALK_ACC      ; was going right: brake harder
+.limitLeft:
+    neg bx
+    cmp ax, bx
+    jge .saveSpeed
+    mov ax, bx
+    jmp .saveSpeed
+.noKey:                         ; friction slows him down to 0
+    cmp ax, 0
+    je .saveSpeed
+    jl .slowLeft
+    sub ax, FRICTION
+    jge .saveSpeed
+    mov ax, 0
+    jmp .saveSpeed
+.slowLeft:
+    add ax, FRICTION
+    jle .saveSpeed
+    mov ax, 0
+.saveSpeed:
+    mov [mario_vx], ax
+    cmp byte [keys+KEY_SPACE], 1    ;---- jump
+    je .spaceDown
+    mov byte [space_used], 0    ; Space let go: next press may jump
+    cmp word [mario_vy], JUMP_CUT
+    jge .jumpDone
+    mov word [mario_vy], JUMP_CUT   ; let go while rising: short jump
+    jmp .jumpDone
+.spaceDown:
+    cmp byte [on_ground], 1     ; only from the ground, once per press
+    jne .jumpDone
+    cmp byte [space_used], 1
+    je .jumpDone
+    mov word [mario_vy], JUMP_SPEED
+    mov byte [on_ground], 0
+    mov byte [space_used], 1
+.jumpDone:
+    mov ax, [mario_vy]          ;---- gravity
+    add ax, GRAVITY
+    cmp ax, MAX_FALL
+    jle .fallOk
+    mov ax, MAX_FALL
+.fallOk:
+    mov [mario_vy], ax
+    push word mario_xf          ;---- move X, then walls
+    push word [mario_vx]
+    call AddSpeed
+    mov cx, [mario_x]           ; CX = side in front of him
+    cmp word [mario_vx], 0
+    je .xDone
+    jl .testWall
+    add cx, 15
+.testWall:
+    push cx
+    call WallAt
+    cmp ax, 1
+    jne .xDone
+    and cx, 0FFF0h              ; x of the wall tile
+    add cx, 16                  ; going left: stand right of it
+    cmp word [mario_vx], 0
+    jl .placeX
+    sub cx, 32                  ; going right: stand left of it
+.placeX:
+    mov [mario_x], cx
+    mov byte [mario_xf], 0
+    mov word [mario_vx], 0
+.xDone:
+    push word mario_yf          ;---- move Y, then floor / ceiling
+    push word [mario_vy]
+    call AddSpeed
+    cmp word [mario_vy], 0
+    jl .goingUp
+    mov dx, [mario_y]           ; falling: pixel under the feet
+    add dx, [mario_h]
+    push word [mario_x]
+    push dx
+    call IsSolid
+    mov bx, ax
+    mov cx, [mario_x]
+    add cx, 15
+    push cx
+    push dx
+    call IsSolid
+    or ax, bx
+    mov [on_ground], al
+    cmp ax, 1
+    jne .yDone
+    and dx, 0FFF0h              ; land on top of the tile
+    sub dx, [mario_h]
+    mov [mario_y], dx
+    mov byte [mario_yf], 0
+    mov word [mario_vy], 0
+    mov word [stomp_chain], 0
+    jmp .yDone
+.goingUp:                       ; rising: test middle, left, right of head
+    mov byte [on_ground], 0
+    mov dx, [mario_y]
+    mov cx, [mario_x]
+    add cx, 8
+    push cx
+    push dx
+    call IsSolid
+    cmp ax, 1
+    je .hitHead
+    sub cx, 8
+    push cx
+    push dx
+    call IsSolid
+    cmp ax, 1
+    je .hitHead
+    add cx, 15
+    push cx
+    push dx
+    call IsSolid
+    cmp ax, 1
+    jne .yDone
+.hitHead:
+    push cx                     ; the block reacts
+    push dx
+    call HitBlock
+    and dx, 0FFF0h              ; Mario just under the block, falling
+    add dx, 16
+    mov [mario_y], dx
+    mov byte [mario_yf], 0
+    mov word [mario_vy], 0
+.yDone:
+    cmp word [mario_y], 192     ; fell into a pit?
+    jl .done
+    mov byte [dead], 2          ; 2 = pit (no hop)
+.done:
+    popa
+    ret
+
+; WallAt(x) -> AX = 1 if a solid tile is at column x beside Mario's
+; body (top, top+15 and bottom are tested)
+WallAt:
+    push bp
+    mov bp, sp
+    push bx
+    mov bx, [mario_y]
+    push word [bp+4]
+    push bx
+    call IsSolid
+    cmp ax, 1
+    je .done
+    add bx, 15
+    push word [bp+4]
+    push bx
+    call IsSolid
+    cmp ax, 1
+    je .done
+    mov bx, [mario_y]
+    add bx, [mario_h]
+    dec bx
+    push word [bp+4]
+    push bx
+    call IsSolid
+.done:
+    pop bx
+    pop bp
+    ret 2
+
+; DrawMario: stand / run / jump picture, Small or Super.
+; While blinking he is drawn only every other 2 ticks.
+DrawMario:
+    pusha
+    cmp byte [mario_visible], 1
+    jne .done
+    cmp word [invuln], 0
+    je .draw
+    test word [ticks], 2
+    jnz .done
+.draw:
+    mov si, 0                   ; SI = 0 stand, 2 run, 4 jump
+    cmp byte [on_ground], 1
+    je .onGround
+    mov si, 4
+    jmp .picked
+.onGround:
+    cmp word [mario_vx], 0
+    je .picked
+    mov si, 2
+.picked:
+    mov al, [facing]            ; flags: MIRROR if facing left
+    mov ah, 0
+    or ax, WORLD
+    mov bx, [small_pictures+si]
+    cmp byte [hp], 2
+    jne .show
+    mov bx, [super_pictures+si]
+    or ax, TALL
+.show:
+    push word [mario_x]
+    push word [mario_y]
+    push bx
+    push ax
+    call DrawSprite
+.done:
+    popa
+    ret
+
 ;===================== NEW GAME, DYING, WINNING ======================
 ; ChangeState(state): switch the state and forget any old key press
 ChangeState:
@@ -410,6 +696,65 @@ ChangeState:
     pop ax
     pop bp
     ret 2
+
+; NewGame: score, coins and lives back to the start, then the level
+NewGame:
+    mov word [score_low], 0
+    mov word [score_high], 0
+    mov word [coins], 0
+    mov word [lives], 3
+    call ResetLevel
+    ret
+
+; ResetLevel: start of a life - map, enemies, mushroom, clock, camera
+; and Mario go back to the start
+ResetLevel:
+    pusha
+    push es
+    call ResetMap
+    push ds
+    pop es
+    mov si, enemy_start         ; enemy start table -> enemies
+    mov di, enemies
+    mov cx, 8*E_SIZE/2
+    cld
+    rep movsw
+    mov di, mario_xf            ; all Mario variables = 0 (REP STOSB)
+    mov cx, mario_end - mario_xf
+    mov al, 0
+    rep stosb
+    mov byte [mush+E_TYPE], 0
+    mov word [mario_x], 32
+    mov word [mario_y], 144
+    mov word [mario_h], 16
+    mov byte [hp], 1
+    mov byte [on_ground], 1
+    mov byte [space_used], 1
+    mov byte [mario_visible], 1
+    mov word [time_left], 300
+    mov word [time_parts], 0
+    mov word [camera_x], 0
+    mov word [coin_timer], 0
+    pop es
+    popa
+    ret
+
+; DrawGame: the whole game picture
+DrawGame:
+    push word SKY
+    call ClearBuffer
+    call DrawMap
+    call DrawItems
+    call DrawEnemies
+    call DrawMario
+    push word 0                 ; black strip under the level
+    push word 192
+    push word 320
+    push word 8
+    push word BLACK
+    call FillRect
+    call DrawHUD
+    ret
 
 ;================= STATES (called through state_table) ===============
 ; TITLE: Up / Down choose, Enter selects, Esc exits
@@ -468,6 +813,51 @@ StateTitle:
     call DrawTexts
     popa
     ret
+
+; PLAYING: one frame of the game
+StatePlay:
+    pusha
+    call GetKey
+    cmp ax, KEY_P
+    jne .notPause
+    push word S_PAUSE
+    call ChangeState
+.notPause:
+    cmp ax, KEY_ESC
+    jne .notEsc
+    push word S_TITLE
+    call ChangeState
+.notEsc:
+    cmp ax, KEY_T               ; debug: time = 5
+    jne .notT
+    mov word [time_left], 5
+.notT:
+    cmp ax, KEY_C               ; debug: coins = 99
+    jne .notC
+    mov word [coins], 99
+.notC:
+    cmp word [state], S_PLAY
+    jne .draw
+    call MoveMario
+    call MoveEnemies
+    call MoveMushroom
+    call CheckMario
+    call CountTime
+    cmp byte [dead], 0
+    je .alive
+    call StartDying
+    jmp .draw
+.alive:
+    cmp byte [flag_touched], 1
+    jne .camera
+    call StartWin
+    jmp .draw
+.camera:
+    call MoveCamera
+.draw:
+    call DrawGame
+    popa
+    ret
 StateExit:                      ; never runs: the main loop stops first
     ret
 ;================================ DATA ================================
@@ -477,6 +867,34 @@ menu           dw 0             ; 0 START GAME, 1 EXIT
 timer          dw 0
 state_table    dw StateTitle, StatePlay, StatePause, StateDying, StateLost
                dw StateWin, StateDone, StateOver, StateExit
+score_low      dw 0             ; 32-bit score = score_high:score_low
+score_high     dw 0
+coins          dw 0
+lives          dw 3
+time_left      dw 300
+time_parts     dw 0             ; 182 parts = 1 second
+mario_xf       db 0             ; x = fraction byte + pixel word
+mario_x        dw 0
+mario_yf       db 0             ; y = fraction byte + pixel word
+mario_y        dw 0
+mario_vx       dw 0             ; 8.8 speeds
+mario_vy       dw 0
+mario_h        dw 0             ; 16 Small, 32 Super
+mario_old_y    dw 0
+on_ground      db 0
+hp             db 0             ; 1 Small, 2 Super
+facing         db 0             ; 0 right, 1 left
+space_used     db 0             ; Space not let go since the last jump
+invuln         dw 0             ; blinking ticks left
+stomp_chain    dw 0
+dead           db 0             ; 1 enemy / time, 2 pit
+falling        db 0
+flag_touched   db 0
+mario_visible  db 0
+mario_end:
+camera_x       dw 0
+small_pictures dw small_stand, small_run, small_jump
+super_pictures dw super_stand, super_run, super_jump
 palette  db 0,0,0, 63,63,63, 4,4,4, 54,10,6, 63,42,26, 34,18,4   ; 0-5
          db 8,14,48, 60,38,20, 38,16,4, 46,20,6, 63,52,8, 44,28,0 ; 6-B
          db 6,40,6, 30,58,22, 0,20,0, 38,22,10                    ; C-F
@@ -521,20 +939,80 @@ font:
     db 44h,44h,44h,54h,54h,54h,28h,0, 44h,44h,28h,10h,28h,44h,44h,0   ; W X
     db 44h,44h,28h,10h,10h,10h,10h,0, 7Ch,04h,08h,10h,20h,40h,7Ch,0   ; Y Z
 
+; ---- pictures: 16 pixels a row, one hex digit = one colour (palette 0-F),
+; "0" = transparent, 4 rows a line. 16 rows (Super Mario 32). All face right.
+small_stand:  ; small Mario standing
+db "0000033333000000","0000333333333000","0000555442400000","0005454442444000"
+db "0005455444244400","0005544442222000","0000044444440000","0000336333000000"
+db "0003336336333000","0033336666333300","004436A66A634400","0044466666644400"
+db "0044666666664400","0000666006660000","0005550000555000","0055550000555500"
+small_run:  ; small Mario running
+db "0000033333000000","0000333333333000","0000555442400000","0005454442444000"
+db "0005455444244400","0005544442222000","0000044444440000","0000333363300000"
+db "0044333366334400","044433366A634440","0440666666660550","0000666666666550"
+db "0006666666666550","0055666000666500","0055500000000000","0005550000000000"
+small_jump:  ; small Mario jumping
+db "0000033333000444","0000333333333444","0000555442400333","0005454442444333"
+db "0005455444244433","0005544442222330","0000044444443300","0033333633363000"
+db "0333333363336005","4433333366666055","44406636A66A6655","0405666666666655"
+db "0055566666666655","0555666666600000","0500666600000000","0000000000000000"
+super_stand:  ; Super Mario standing (16x32)
+db "0000000000000000","0000000000000000","0000033333000000","0003333333333000"
+db "0003333333333330","0005555444240000","0054455444244400","0054455544424440"
+db "0055444444222220","0000444444444400","0000044444444000","0000333633330000"
+db "0003333633333000","0033333663333300","0333333666333330","03333366A66A3333"
+db "0443336666663344","0444366666666444","0444666666666444","0044666666666440"
+db "0006666666666600","0006666666666600","0006666606666600","0006666000666600"
+db "0006666000666600","0006666000666600","0006666000666600","0000666000666000"
+db "0005555000555500","0055555000555550","0555555000555555","0555555000555555"
+super_run:  ; Super Mario running (16x32)
+db "0000000000000000","0000000000000000","0000033333000000","0003333333333000"
+db "0003333333333330","0005555444240000","0054455444244400","0054455544424440"
+db "0055444444222220","0000444444444400","0000044444444000","0000333633330000"
+db "0033333663333000","0333333666333344","43333366A66A3444","4433336666663440"
+db "4403366666666000","0006666666666000","0066666666666600","0066666666666660"
+db "0066666606666660","0666666000666660","0666660000066660","6666600000006666"
+db "6666000000000666","6660000000000666","6660000000000666","5550000000000555"
+db "5555000000000555","5555000000005555","0555000000005555","0000000000000000"
+super_jump:  ; Super Mario jumping (16x32)
+db "0000000000000044","0000033333000444","0003333333333444","0003333333333333"
+db "0005555444240333","0054455444244333","0054455544424433","0055444444222233"
+db "0000444444444330","0000044444444330","0033333633333300","0333333633333000"
+db "3333333663330000","3333333666330000","43333366A66A0000","4433336666660000"
+db "4400666666666000","0006666666666600","0006666666666660","0066666606666665"
+db "0066666000666655","0666660000066555","0666600000005555","6666000000000550"
+db "6660000000000000","5550000000000000","5555000000000000","0555000000000000"
+db "0000000000000000","0000000000000000","0000000000000000","0000000000000000"
+
 ; ---- not written yet: empty stubs, replaced in later commits ----
+CheckMario:       ret
+CountTime:        ret
+DrawEnemies:      ret
+DrawHUD:          ret
+DrawItems:        ret
 DrawMap:          ret
+DrawSprite:       ret 8
 GetKey:           ret
+HitBlock:         ret 4
 InstallInterrupts: ret
-NewGame:          ret
+IsSolid:          ret 4
+MoveEnemies:      ret
+MoveMushroom:     ret
 RemoveInterrupts: ret
 ResetMap:         ret
-StatePlay:        ret
+StartDying:       ret
+StartWin:         ret
+StatePause:       ret
 StateWin:         ret
 WaitForTick:      ret
-camera_x: dw 0
+coin_timer: dw 0
+enemies: times 128 db 0
+enemy_start: times 128 db 0
+keys: times 128 db 0
 last_key: dw 0
+mush: times 16 db 0
+ticks: dw 0
 StateDone:        ret
-StatePause:       ret
 StateDying:       ret
-StateOver:        ret
 StateLost:        ret
+StateOver:        ret
