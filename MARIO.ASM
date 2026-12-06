@@ -447,6 +447,36 @@ AddSpeed:
     popa
     pop bp
     ret 4
+
+; Overlap(x1, y1, h1, x2, y2, h2) -> AX = 1 if two boxes 16 wide touch.
+; (2 px are left out on each side.) Touch when x1 < x2+12, x2 < x1+12,
+; y1 < y2+h2 and y2 < y1+h1.
+Overlap:
+    push bp
+    mov bp, sp
+    push bx
+    mov ax, 0
+    mov bx, [bp+8]
+    add bx, 12
+    cmp [bp+14], bx
+    jge .done
+    mov bx, [bp+14]
+    add bx, 12
+    cmp [bp+8], bx
+    jge .done
+    mov bx, [bp+6]
+    add bx, [bp+4]
+    cmp [bp+12], bx
+    jge .done
+    mov bx, [bp+12]
+    add bx, [bp+10]
+    cmp [bp+6], bx
+    jge .done
+    mov ax, 1
+.done:
+    pop bx
+    pop bp
+    ret 12
 ;=============================== MARIO ===============================
 ; mario_x, mario_y = top-left corner. mario_h = 16 (Small) or 32 (Super).
 
@@ -684,6 +714,285 @@ DrawMario:
     popa
     ret
 
+;============================== ENEMIES ==============================
+; 8 records of 16 bytes; BX points to one, fields are [bx+E_X] etc.
+
+; WalkForward(record) -> AX = 1 if it turned: move left or right; at a
+; wall go back to the old place and turn around (also for the mushroom)
+WalkForward:
+    push bp
+    mov bp, sp
+    push bx
+    push cx
+    push dx
+    push si
+    mov bx, [bp+4]
+    mov dl, [bx+E_XF]           ; old x in DL and CX
+    mov cx, [bx+E_X]
+    mov ax, [bx+E_SPEED]
+    cmp byte [bx+E_DIR], 1
+    je .move
+    neg ax                      ; going left
+.move:
+    lea si, [bx+E_XF]
+    push si
+    push ax
+    call AddSpeed
+    mov ax, [bx+E_X]            ; front edge
+    cmp byte [bx+E_DIR], 1
+    jne .test
+    add ax, 15
+.test:
+    push ax
+    mov ax, [bx+E_Y]
+    add ax, 8
+    push ax
+    call IsSolid
+    cmp ax, 1
+    jne .done
+    mov [bx+E_XF], dl           ; wall: back, and turn around
+    mov [bx+E_X], cx
+    xor byte [bx+E_DIR], 1
+.done:
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop bp
+    ret 2
+
+; Fall(record): gravity, then land on a solid tile
+Fall:
+    push bp
+    mov bp, sp
+    pusha
+    mov bx, [bp+4]
+    mov ax, [bx+E_VY]
+    add ax, GRAVITY
+    cmp ax, MAX_FALL
+    jle .speedOk
+    mov ax, MAX_FALL
+.speedOk:
+    mov [bx+E_VY], ax
+    lea cx, [bx+E_YF]
+    push cx
+    push ax
+    call AddSpeed
+    mov dx, [bx+E_Y]            ; pixel under the feet
+    add dx, 16
+    push word [bx+E_X]
+    push dx
+    call IsSolid
+    mov si, ax
+    mov cx, [bx+E_X]
+    add cx, 15
+    push cx
+    push dx
+    call IsSolid
+    or ax, si
+    jz .done
+    and dx, 0FFF0h              ; stand on the tile
+    sub dx, 16
+    mov [bx+E_Y], dx
+    mov byte [bx+E_YF], 0
+    mov word [bx+E_VY], 0
+.done:
+    popa
+    pop bp
+    ret 2
+
+; AtLedge(record) -> AX = 1 if there is no floor under the front edge
+AtLedge:
+    push bp
+    mov bp, sp
+    push bx
+    mov bx, [bp+4]
+    mov ax, [bx+E_X]
+    cmp byte [bx+E_DIR], 1
+    jne .test
+    add ax, 15
+.test:
+    push ax
+    mov ax, [bx+E_Y]
+    add ax, 16
+    push ax
+    call IsSolid
+    xor ax, 1                   ; solid (1) -> 0, empty (0) -> 1
+    pop bx
+    pop bp
+    ret 2
+
+; Touches(record, all) -> AX = address of another enemy it touches, or 0.
+; all = 0: only walking enemies and still shells (used for turning)
+; all = 1: every enemy that is not squashed (used by a sliding shell)
+Touches:
+    push bp
+    mov bp, sp
+    push bx
+    push cx
+    push si
+    mov bx, [bp+6]
+    mov si, enemies
+    mov cx, 8
+.next:
+    cmp si, bx
+    je .skip
+    cmp byte [si+E_TYPE], 0
+    je .skip
+    cmp byte [si+E_STATE], FLAT
+    je .skip
+    cmp word [bp+4], 1
+    je .test
+    cmp byte [si+E_STATE], SLIDING
+    je .skip
+.test:
+    push word [bx+E_X]
+    push word [bx+E_Y]
+    push word 16
+    push word [si+E_X]
+    push word [si+E_Y]
+    push word 16
+    call Overlap
+    cmp ax, 1
+    jne .skip
+    mov ax, si
+    jmp .done
+.skip:
+    add si, E_SIZE
+    loop .next
+    mov ax, 0
+.done:
+    pop si
+    pop cx
+    pop bx
+    pop bp
+    ret 4
+
+; MoveEnemies: one step for every enemy
+MoveEnemies:
+    pusha
+    mov bx, enemies
+    mov cx, 8
+.next:
+    cmp byte [bx+E_TYPE], 0
+    je near .skip               ; (near: the label is far away)
+    cmp word [bx+E_Y], 200      ; in a pit: removed
+    jge near .remove            ; (near: the label is far away)
+    mov ax, [camera_x]          ; far left of the camera: removed
+    sub ax, 48
+    cmp [bx+E_X], ax
+    jl near .remove             ; (near: the label is far away)
+    mov al, [bx+E_STATE]
+    cmp al, WALKING
+    je .walking
+    cmp al, SLIDING
+    je .sliding
+    cmp al, SHELL
+    je .fall                    ; a still shell only falls
+    cmp al, FLAT
+    je .flat
+    mov ax, [camera_x]          ; WAITING: start one tile from the screen
+    add ax, 336
+    cmp [bx+E_X], ax
+    jge .skip
+    mov byte [bx+E_STATE], WALKING
+    jmp .skip
+.flat:
+    dec byte [bx+E_TIMER]       ; squashed Goomba disappears
+    jnz .skip
+    jmp .remove
+.walking:
+    mov dl, [bx+E_XF]           ; old x in DL and SI, old direction in DH
+    mov si, [bx+E_X]
+    mov dh, [bx+E_DIR]
+    push bx
+    call WalkForward            ; turns at walls by itself
+    cmp ax, 1
+    je .fall
+    push bx                     ; another enemy in the way?
+    push word 0
+    call Touches
+    cmp ax, 0
+    jne .turnBack
+    cmp byte [bx+E_TYPE], KOOPA ; a Koopa also turns at a ledge
+    jne .fall
+    push bx
+    call AtLedge
+    cmp ax, 1
+    jne .fall
+.turnBack:
+    mov [bx+E_XF], dl
+    mov [bx+E_X], si
+    xor byte [bx+E_DIR], 1
+    jmp .fall
+.sliding:
+    cmp byte [bx+E_TIMER], 0    ; grace time after the kick
+    je .slide
+    dec byte [bx+E_TIMER]
+.slide:
+    push bx
+    call WalkForward            ; bounces off walls
+    push bx
+    push word 1
+    call Touches                ; hits an enemy: it is removed, +500
+    cmp ax, 0
+    je .fall
+    mov si, ax
+    mov byte [si+E_TYPE], 0
+    push word 500
+    call AddScore
+.fall:
+    push bx
+    call Fall
+    jmp .skip
+.remove:
+    mov byte [bx+E_TYPE], 0
+.skip:
+    add bx, E_SIZE
+    dec cx                      ; (LOOP cannot jump this far)
+    jnz .next
+    popa
+    ret
+
+; DrawEnemies: the right picture for every enemy
+DrawEnemies:
+    pusha
+    mov bx, enemies
+    mov cx, 8
+.next:
+    cmp byte [bx+E_TYPE], 0
+    je .skip
+    mov dx, WORLD               ; DX = flags
+    cmp byte [bx+E_TYPE], KOOPA
+    je .koopa
+    mov ax, goomba_flat_pic
+    cmp byte [bx+E_STATE], FLAT
+    je .draw
+    mov ax, goomba_pic
+    test word [ticks], 4        ; flip every 4 ticks = walking
+    jz .draw
+    or dx, MIRROR
+    jmp .draw
+.koopa:
+    mov ax, shell_pic
+    cmp byte [bx+E_STATE], SHELL
+    jge .draw                   ; SHELL or SLIDING
+    mov ax, koopa_pic
+    cmp byte [bx+E_DIR], 1
+    je .draw
+    or dx, MIRROR               ; walking left
+.draw:
+    push word [bx+E_X]
+    push word [bx+E_Y]
+    push ax
+    push dx
+    call DrawSprite
+.skip:
+    add bx, E_SIZE
+    loop .next
+    popa
+    ret
+
 ;===================== NEW GAME, DYING, WINNING ======================
 ; ChangeState(state): switch the state and forget any old key press
 ChangeState:
@@ -912,6 +1221,23 @@ title_texts dw 72,18,txt_title1,RED,2, 70,16,txt_title1,YELLOW,2
             dw 144,78,txt_exit,WHITE,1, 48,94,txt_team1,YELLOW,1
             dw 48,105,txt_team2,WHITE,1, 48,116,txt_team3,WHITE,1
             dw 60,128,txt_help,GOLD,1, -1
+enemies    times 8*E_SIZE db 0  ; enemies while playing
+
+; ---- enemies at the start of a life (copied into "enemies") ----
+%macro ENEMY 3                  ; type, x, speed: one 16-byte record
+    db %1, WAITING, 0           ; type, state, x fraction
+    dw %2                       ; x
+    db 0                        ; y fraction
+    dw 144, %3, 0, 0, 0         ; y, speed, direction+timer, vy, spare
+%endmacro
+enemy_start:
+    ENEMY GOOMBA, 208, GOOMBA_SPEED     ; near the start
+    ENEMY KOOPA,  288, KOOPA_SPEED      ; between the two pipes
+    ENEMY GOOMBA, 576, GOOMBA_SPEED     ; two Goombas together
+    ENEMY GOOMBA, 600, GOOMBA_SPEED
+    ENEMY GOOMBA, 704, GOOMBA_SPEED     ; under the bricks
+    ENEMY KOOPA,  784, KOOPA_SPEED      ; before the stairs
+    times 2*E_SIZE db 0         ; 2 free places (8 enemies at most)
 ; ---- font: characters 43 (+) to 90 (Z), 8 bytes each, 1 bit = 1 pixel ----
 font:
     db 0,10h,10h,7Ch,10h,10h,0,0, 0,0,0,0,0,0,0,0   ; + ,
@@ -983,11 +1309,31 @@ db "4400666666666000","0006666666666600","0006666666666660","0066666606666665"
 db "0066666000666655","0666660000066555","0666600000005555","6666000000000550"
 db "6660000000000000","5550000000000000","5555000000000000","0555000000000000"
 db "0000000000000000","0000000000000000","0000000000000000","0000000000000000"
+goomba_pic:  ; Goomba
+db "0000005555000000","0000055555500000","0000555555550000","0005555555555000"
+db "0052255555522500","0555122552215550","0555121551215550","5555111551115555"
+db "5555555555555555","5555555555555555","0555544444455550","0000004444000000"
+db "0000044444422000","0022244444222200","0222224442222220","0222222002222200"
+goomba_flat_pic:  ; Goomba squashed
+db "0000000000000000","0000000000000000","0000000000000000","0000000000000000"
+db "0000000000000000","0000000000000000","0000000000000000","0000000000000000"
+db "0000555555550000","0055112552115500","0555555555555550","5555555555555555"
+db "0555444444445550","0222244444422220","2222220000222222","0000000000000000"
+koopa_pic:  ; Koopa Troopa
+db "0000000000000000","0000000000AAA000","000000000AAAAA00","000000000AA21A00"
+db "000000000AA22A00","0000000000AAAAA0","00000DDDD0AAAA00","0000DEEDDD0AA000"
+db "000DEEDDEED0AA00","00DDEEEEDDEDAA00","00DEEDDEEEED0A00","0111111111111100"
+db "00DDDDDDDDDDDD00","000AAAA00AAAA000","00AAAAA00AAAAA00","0022220000222200"
+shell_pic:  ; Koopa shell
+db "0000000000000000","0000000000000000","0000000000000000","0000000000000000"
+db "0000000000000000","000000DDDD000000","0000DDEEDDDD0000","000DEEDDDDEED000"
+db "00DDEEDEEDEEDD00","00DEEEEDDEEEED00","0DDDEEDDDDEEDDD0","0DDEEDDEEDDEEDD0"
+db "0111111111111110","00DDDDDDDDDDDD00","0001111111111000","0000111111110000"
 
 ; ---- not written yet: empty stubs, replaced in later commits ----
+AddScore:         ret 2
 CheckMario:       ret
 CountTime:        ret
-DrawEnemies:      ret
 DrawHUD:          ret
 DrawItems:        ret
 DrawMap:          ret
@@ -996,7 +1342,6 @@ GetKey:           ret
 HitBlock:         ret 4
 InstallInterrupts: ret
 IsSolid:          ret 4
-MoveEnemies:      ret
 MoveMushroom:     ret
 RemoveInterrupts: ret
 ResetMap:         ret
@@ -1006,8 +1351,6 @@ StatePause:       ret
 StateWin:         ret
 WaitForTick:      ret
 coin_timer: dw 0
-enemies: times 128 db 0
-enemy_start: times 128 db 0
 keys: times 128 db 0
 last_key: dw 0
 mush: times 16 db 0
